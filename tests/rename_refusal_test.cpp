@@ -16,7 +16,9 @@
 #include <fstream>
 #include <iterator>
 #include <print>
+#include <semaphore>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -24,12 +26,18 @@
 
 namespace {
   std::atomic<int> linkError{0};
-}
+  std::atomic<bool> pauseLink{false};
+  std::binary_semaphore linking{0}, resumeLink{0};
+} // namespace
 
 // Model a fuseblk driver that also refuses hard links, independently of renameat2 support.
 extern "C" int linkat(int fromfd, const char* from, int tofd, const char* to, int flags) noexcept(
     noexcept(::linkat(fromfd, from, tofd, to, flags))
 ) {
+  if (pauseLink && std::string_view(to) == "data") {
+    linking.release();
+    resumeLink.acquire();
+  }
   if (const int error = linkError.load()) {
     errno = error;
     return -1;
@@ -42,8 +50,8 @@ namespace {
 
   struct Fixture {
     fs::path root;
-    Fixture() {
-      auto pattern = (fs::temp_directory_path() / "luciole-rename-refusal-XXXXXX").native();
+    explicit Fixture(const fs::path& parent = fs::temp_directory_path()) {
+      auto pattern = (parent / "luciole-rename-refusal-XXXXXX").native();
       TEST_CHECK(::mkdtemp(pattern.data()) != nullptr);
       root = pattern;
     }
@@ -180,6 +188,99 @@ namespace {
     }
   }
 
+  void testFuseBlockMove(Pump& pump, const luciole::transfer::WritebackOps& ops) {
+    Fixture f;
+    const auto* other = ::access("/dev/shm", W_OK) == 0 ? "/dev/shm" : "/tmp";
+    struct stat from{}, to{};
+    TEST_CHECK(::stat(other, &from) == 0 && ::stat(f.root.c_str(), &to) == 0);
+    if (from.st_dev == to.st_dev) {
+      std::println("Cross-mount move skipped: no second writable filesystem");
+      return;
+    }
+    Fixture input(other);
+    const auto source = input.root / "folder";
+    const auto target = f.root / "folder";
+    const auto run = [&](const auto& hooks, luciole::TransferOutcome expected) {
+      fs::create_directories(source / "nested/empty");
+      std::ofstream(source / "nested/data") << "payload";
+      luciole::TransferService transfer(hooks);
+      transfer.useOperationHistory();
+      TEST_CHECK(transfer.start({{location(source)}, location(f.root), luciole::TransferAction::Move}));
+      pump.until([&] { return !transfer.busy(); });
+      const auto& result = transfer.results().front();
+      if (result.outcome != expected) {
+        std::println(stderr, "Unexpected move outcome: {}", transfer.report());
+      }
+      TEST_CHECK(result.outcome == expected);
+      if (expected == luciole::TransferOutcome::Moved) {
+        TEST_CHECK(!fs::exists(source) && transfer.receipt());
+        TEST_CHECK(read(target / "nested/data") == "payload" && fs::is_empty(target / "nested/empty"));
+      } else {
+        TEST_CHECK(!transfer.receipt() && read(source / "nested/data") == "payload");
+        TEST_CHECK(fs::is_directory(source / "nested/empty"));
+      }
+    };
+    auto failing = ops;
+    failing.sync = [&](int) {
+      TEST_CHECK(fs::exists(source) && read(target / "nested/data") == "payload");
+      luciole::throwErrno(EIO);
+    };
+    run(failing, luciole::TransferOutcome::Partial);
+    TEST_CHECK(read(target / "nested/data") == "payload");
+    fs::remove_all(target);
+    auto changed = ops;
+    changed.sync = [&](int) { std::ofstream(target / "nested/data") << "other writer"; };
+    run(changed, luciole::TransferOutcome::Partial);
+    TEST_CHECK(read(target / "nested/data") == "other writer");
+    fs::remove_all(target);
+    for (const bool cancel : {false, true}) {
+      fs::create_directories(source / "nested");
+      std::ofstream(source / "nested/data") << "payload";
+      luciole::TransferService transfer(ops);
+      transfer.useOperationHistory();
+      pauseLink = true;
+      TEST_CHECK(transfer.start({{location(source)}, location(f.root), luciole::TransferAction::Move}));
+      pump.until([&] { return linking.try_acquire() || !transfer.busy(); });
+      TEST_CHECK(transfer.busy());
+      if (cancel) {
+        transfer.cancel();
+      } else {
+        std::ofstream(target / "nested/data") << "other writer";
+      }
+      pauseLink = false;
+      resumeLink.release();
+      pump.until([&] { return !transfer.busy(); });
+      const auto& result = transfer.results().front();
+      TEST_CHECK(result.outcome == luciole::TransferOutcome::Partial && !result.retryable);
+      TEST_CHECK(result.destination == location(target) && !transfer.receipt());
+      TEST_CHECK(read(source / "nested/data") == "payload");
+      if (!cancel) {
+        TEST_CHECK(read(target / "nested/data") == "other writer");
+      }
+      fs::remove_all(target);
+    }
+    run(ops, luciole::TransferOutcome::Moved);
+
+    // A racing root is a conflict, not a partial publication.
+    const auto file = input.root / "item";
+    std::ofstream(file) << "original";
+    auto racing = ops;
+    racing.closeFd = [&](luciole::Fd& fd) {
+      std::ofstream(f.root / "item") << "other writer";
+      return fd.close();
+    };
+    luciole::TransferService transfer(racing);
+    transfer.useOperationHistory();
+    TEST_CHECK(transfer.start({{location(file)}, location(f.root), luciole::TransferAction::Move}));
+    pump.until([&] { return transfer.conflict() || !transfer.busy(); });
+    const auto conflict = transfer.conflict();
+    TEST_CHECK(conflict && transfer.resolve(conflict->id, luciole::TransferConflictChoice::KeepBoth));
+    pump.until([&] { return !transfer.busy(); });
+    TEST_CHECK(transfer.results().front().outcome == luciole::TransferOutcome::Moved);
+    TEST_CHECK(!fs::exists(file) && read(f.root / "item") == "other writer");
+    TEST_CHECK(read(f.root / "item (1)") == "original" && transfer.receipt());
+  }
+
   void testFuseBlockCopy(Pump& pump) {
     Fixture f;
     const auto source = f.root / "efi.zip";
@@ -193,6 +294,7 @@ namespace {
     }};
     testTransfer(pump, luciole::TransferAction::Copy, true, ops);
     testTransfer(pump, luciole::TransferAction::Move, false, ops);
+    testFuseBlockMove(pump, ops);
     testRefusedFolderLinks(pump, ops);
     testLinkedCopyHistory(pump, ops, false);
     testLinkedCopyHistory(pump, ops, true);

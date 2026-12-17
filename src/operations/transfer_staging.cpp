@@ -396,6 +396,26 @@ namespace luciole::transfer {
       });
     }
 
+    bool deferLinkedMove(
+        Node& node, Stage& stage, Tree& source, Tree& output, Writeback::Volume& volume, Work& work,
+        TransferResult& result
+    ) {
+      if (result.outcome != TransferOutcome::Copied) {
+        return false;
+      }
+      result.outcome = TransferOutcome::Partial;
+      if (work.metadataIncomplete) {
+        return false;
+      }
+      if (!stage.clear()) {
+        throwFileError(FileErrorKind::Other, i18n::tr("transfer.staging.leftovers-remain", "name", stage.name()));
+      }
+      // Folder identities changed. Let flushMoves verify the public tree instead of the staged receipt.
+      queueSourceRemoval(node, std::move(source), volume, nullptr, std::move(output), work);
+      result.outcome = TransferOutcome::Moved;
+      return true;
+    }
+
     enum class Placement { Renamed, Conflict, LinkCopy };
     Placement placeStaged(
         const Stage& stage, int destination, const std::string& target, bool replacing, TransferAction action,
@@ -410,8 +430,8 @@ namespace luciole::transfer {
       if (error == EEXIST || (replacing && error == ENOENT)) {
         return Placement::Conflict;
       }
-      // NTFS-3G rejects both flags. Only new copies can use exclusive links (testFuseBlockCopy).
-      if (action == TransferAction::Copy
+      // NTFS-3G rejects both flags. A staged move can publish exclusive links too (testFuseBlockMove).
+      if ((action == TransferAction::Copy || (action == TransferAction::Move && !replacing))
           && (error == EINVAL || error == EOPNOTSUPP)
           && work.writeback.isFuseBlock(destination)) {
         if (replacing) {
@@ -579,10 +599,14 @@ namespace luciole::transfer {
             const auto placed = placeStaged(stage, destination, target, replace.has_value(), action, work);
             if (placed != Placement::Renamed) {
               if (placed == Placement::LinkCopy) {
-                if (auto copied = placeLinkedCopy(node, destination, target, stage, *tree, work)) {
+                // Linking rewrites the tree with public revisions. Keep the original for source removal.
+                const bool moving = action == TransferAction::Move;
+                auto& linked = moving ? output.emplace(*tree) : *tree;
+                if (auto copied = placeLinkedCopy(node, destination, target, stage, linked, work)) {
                   published = true;
                   result = std::move(*copied);
-                  work.writeback.published(*volume, node.result);
+                  work.writeback.published(*volume, node.result, moving);
+                  deferred = moving && deferLinkedMove(node, stage, *tree, linked, *volume, work, result);
                   break;
                 }
               }

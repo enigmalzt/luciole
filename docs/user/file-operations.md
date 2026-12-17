@@ -24,7 +24,7 @@ When copying or moving to removable storage or mounted network shares, progress 
 
 A move between separate mount points can require copying and then removing the original, even when both folders are on the same drive. Luciole finishes writing and rechecks the destination before removing the copied sources. If the copy changed or disappeared, check both locations in the partial transfer report. Recursive removal stops at mounted folders, including bind mounts.
 
-On NTFS-3G, use **Keep Both** or **Skip** when a file already exists. You can also merge folders. If the mount cannot safely replace an item, Luciole leaves it untouched. New folders can appear one entry at a time. If copying stops partway through, check the destination shown in File Operations.
+On NTFS-3G, use **Keep Both** or **Skip** when a file already exists. You can also merge folders. If the mount cannot safely replace an item, Luciole leaves it untouched. When copying or moving from another filesystem, new folders can appear one entry at a time. If publication stops partway through, Luciole keeps the source and leaves the partial folder for inspection. Check the destination shown in File Operations before trying again.
 
 Undo and Redo check the contents of copied NTFS-3G folders. Changes to the filesystem's directory index size alone do not invalidate history. Edits to files or folder contents still do.
 
